@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Emberfall</title>
+<style>
+  body { background:#100d08; color:#e8dcc0; font-family: Georgia, 'Times New Roman', serif; margin:0; padding:12px; line-height:1.55; }
+  a { color:#e0a83c; text-decoration: underline; cursor:pointer; }
+  a:hover { color:#ffd97a; }
+  a.dim { color:#8a7d5f; }
+  a.sel { color:#fff2d0; font-weight:bold; }
+  h1 { font-size:26px; margin:4px 0; color:#f0c060; letter-spacing:1px; }
+  h2 { font-size:19px; margin:14px 0 4px; color:#f0c060; }
+  .wrap { max-width:860px; margin:0 auto; }
+  .topbar { border-bottom:1px solid #4a3a1e; padding-bottom:6px; margin-bottom:8px; }
+  .nav { font-size:17px; margin:6px 0; }
+  .scene { border:1px solid #4a3a1e; min-height:190px; display:flex; flex-direction:column; align-items:center; justify-content:center; text-align:center; padding:18px; margin:10px 0; }
+  .scene .place { font-size:15px; letter-spacing:2px; text-transform:uppercase; opacity:.85; }
+  .scene .doing { font-size:26px; margin:8px 0 2px; color:#fff2d0; }
+  .scene .timer { font-size:40px; font-weight:bold; color:#ffd97a; font-variant-numeric: tabular-nums; }
+  .log { color:#b8a888; font-size:15px; }
+  .log div { margin:2px 0; }
+  .err { color:#ff8a7a; }
+  .ok { color:#9ad67a; }
+  input { background:#1c1710; color:#e8dcc0; border:1px solid #4a3a1e; padding:7px 9px; font-family:inherit; font-size:16px; margin:3px 4px 3px 0; }
+  .items { display:flex; flex-wrap:wrap; gap:4px 18px; }
+  .chatbox { border-top:1px solid #4a3a1e; margin-top:18px; padding-top:8px; }
+  .chatmsgs { height:150px; overflow-y:auto; font-size:15px; }
+  .chatmsgs b { color:#f0c060; }
+  #popup { position:fixed; inset:0; background:rgba(0,0,0,.65); display:none; align-items:center; justify-content:center; z-index:10; }
+  #popup .box { background:#1c1710; border:1px solid #e0a83c; padding:20px; max-width:340px; width:88%; text-align:center; }
+  .small { font-size:14px; color:#b8a888; }
+</style>
+</head>
+<body>
+<div class="wrap" id="app"></div>
+<div id="popup"><div class="box" id="popupBox"></div></div>
+
+<script>
+'use strict';
+let S = null;              // server state
+let view = 'now';
+let selSkill = null, selSpot = null;
+let chatChannel = 'World', chatSince = 0, chatMsgs = [];
+let serverOffset = 0;      // serverNow - clientNow
+let authMode = 'login';
+let ownerData = null, listings = [];
+let listItemPick = null;
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const itemName = (id) => S && S.items[id] ? S.items[id].name : id;
+const fmtTime = (sec) => { sec = Math.max(0, Math.ceil(sec)); const m = Math.floor(sec/60), s = sec%60; return m > 0 ? m + 'm ' + String(s).padStart(2,'0') + 's' : s + 's'; };
+const endsIn = (endsAt) => (endsAt - (Date.now() + serverOffset)) / 1000;
+
+async function api(path, body) {
+  const res = await fetch(path, body ? { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) } : {});
+  const data = await res.json().catch(() => ({}));
+  if (data.state) { S = data.state; serverOffset = S.serverNow - Date.now(); }
+  if (!res.ok) throw new Error(data.error || 'Something went wrong.');
+  return data;
+}
+let flash = '';
+async function act(path, body) {
+  try { flash = ''; await api(path, body || {}); }
+  catch (e) { flash = e.message; }
+  render();
+}
+async function refresh() {
+  try { await api('/api/state'); } catch (e) { S = null; }
+  render();
+}
+
+// ---------- auth ----------
+function renderAuth() {
+  $('app').innerHTML = `
+    <h1>Emberfall</h1>
+    <p>A text RPG. Train skills on timers, travel town to town, get rich, join the members.</p>
+    <p>${authMode === 'login'
+      ? '<b>Log in</b> · <a onclick="authMode=\'signup\';render()">Make an account</a>'
+      : '<a onclick="authMode=\'login\';render()">Log in</a> · <b>Make an account</b>'}</p>
+    ${flash ? '<p class="err">' + esc(flash) + '</p>' : ''}
+    ${authMode === 'signup' ? '<div>Character name<br><input id="aName" autocomplete="off"></div>' : ''}
+    <div>Email<br><input id="aEmail" type="email" autocomplete="email"></div>
+    <div>Password<br><input id="aPass" type="password" autocomplete="${authMode === 'signup' ? 'new-password' : 'current-password'}"></div>
+    <p><a onclick="doAuth()">${authMode === 'signup' ? 'Create my character' : 'Log in'}</a></p>`;
+}
+async function doAuth() {
+  const body = { email: $('aEmail').value, password: $('aPass').value };
+  if (authMode === 'signup') body.name = $('aName').value;
+  try {
+    await api(authMode === 'signup' ? '/api/signup' : '/api/login', body);
+    flash = ''; await refresh(); pollChat();
+  } catch (e) { flash = e.message; render(); }
+}
+
+// ---------- shared bits ----------
+function nav() {
+  const links = [['now','Now'],['skills','Skills'],['character','Character'],['world','World'],['market','Market'],['home','Home'],['members','Members']];
+  if (S.isOwner) links.push(['owner','Owner']);
+  return '<div class="nav">' + links.map(([v,label]) =>
+    `<a class="${view===v?'sel':''}" onclick="go('${v}')">${label}</a>`).join(' · ') +
+    ` · <a class="dim" onclick="logout()">Log out</a></div>`;
+}
+async function go(v) {
+  view = v; flash = '';
+  if (v === 'owner') { try { ownerData = await api('/api/owner/players'); } catch(e) { flash = e.message; } }
+  if (v === 'market') { try { const d = await api('/api/listings'); listings = d.listings; } catch(e) { flash = e.message; } }
+  render();
+}
+async function logout() { await api('/api/logout', {}); S = null; render(); }
+
+function sceneHtml() {
+  const [c1, c2, label] = S.town.scene;
+  let doing = 'Idle', timer = '';
+  if (S.jailUntil > Date.now() + serverOffset) {
+    doing = 'In jail';
+    timer = `<div class="timer" data-countdown="${S.jailUntil}">${fmtTime(endsIn(S.jailUntil))}</div>
+             <div><a onclick="act('/api/bail')">Pay 100 gold bail</a></div>`;
+  } else if (S.travel) {
+    doing = 'Travelling to ' + S.towns[S.travel.to].name;
+    timer = `<div class="timer" data-countdown="${S.travel.endsAt}">${fmtTime(endsIn(S.travel.endsAt))}</div>`;
+  } else if (S.action) {
+    const spot = S.spotsHere.find(x => x.id === S.action.spotId);
+    doing = spot ? spot.name : 'Working';
+    timer = `<div class="timer" data-countdown="${S.action.endsAt}">${fmtTime(endsIn(S.action.endsAt))}</div>
+             <div class="small">${S.queue.length ? 'Queued after this: ' + S.queue.length : ''}</div>
+             <div><a onclick="act('/api/cancel')">Stop</a></div>`;
+  } else {
+    doing = S.held ? 'Holding ' + itemName(S.held) : 'Empty hands';
+    timer = '<div class="small">Pick something under Skills.</div>';
+  }
+  return `<div class="scene" style="background:linear-gradient(180deg, ${c1}, ${c2})">
+    <div class="place">${esc(S.town.name)} — ${esc(label)}</div>
+    <div class="doing">${esc(doing)}</div>${timer}</div>`;
+}
+function logHtml() {
+  return '<div class="log">' + S.log.slice().reverse().map(l => '<div>' + esc(l) + '</div>').join('') + '</div>';
+}
+
+// ---------- views ----------
+function viewNow() {
+  return sceneHtml() + `<p>${esc(S.town.desc)}</p>` + logHtml();
+}
+function viewSkills() {
+  const hereSkills = [...new Set(S.spotsHere.map(x => x.skill))];
+  if (!selSkill || !hereSkills.includes(selSkill)) selSkill = hereSkills[0];
+  let h = `<p>Here in ${esc(S.town.name)} you can: ` +
+    hereSkills.map(sk => `<a class="${sk===selSkill?'sel':''}" onclick="selSkill='${sk}';selSpot=null;render()">${sk} (Lv ${S.skills[sk].level})</a>`).join(' · ') +
+    ` · <a onclick="go('world')">Travel the map</a></p>`;
+  const spots = S.spotsHere.filter(x => x.skill === selSkill);
+  if (!selSpot || !spots.find(x => x.id === selSpot)) selSpot = spots[0] && spots[0].id;
+  const sk = S.skills[selSkill];
+  h += `<h2>${selSkill} — level ${sk.level}</h2>
+        <p class="small">${sk.xp} XP · next level at ${sk.nextLevelXp} XP · levels never cap</p>
+        <p>${spots.map(sp => `<a class="${sp.id===selSpot?'sel':''}" onclick="selSpot='${sp.id}';render()">${esc(sp.name)}${sp.level>1?' (Lv '+sp.level+')':''}</a>`).join(' · ')}</p>`;
+  const spot = spots.find(x => x.id === selSpot);
+  if (spot) {
+    const bits = [`${fmtTime(spot.durationSec)} per action`, `+${spot.xp} XP`];
+    if (spot.gives) bits.push(`gives ${spot.gives[1]}x ${itemName(spot.gives[0])}`);
+    if (spot.uses) bits.push(`uses ${spot.uses[1]}x ${itemName(spot.uses[0])}`);
+    if (spot.gold) bits.push(`${spot.gold[0]}–${spot.gold[1]} gold`);
+    if (spot.enemyDmg) bits.push('enemy hits about ' + spot.enemyDmg);
+    if (spot.membersOnly) bits.push('members only');
+    h += `<p><b>${esc(spot.name)}</b> — ${bits.join(' · ')}</p>`;
+    if (spot.blocker) h += `<p class="err">${esc(spot.blocker)}</p>`;
+    else h += `<p><a onclick="act('/api/action',{spotId:'${spot.id}',count:1})">Start</a> ·
+               <a onclick="act('/api/action',{spotId:'${spot.id}',count:5})">Queue x5</a> ·
+               <a onclick="act('/api/action',{spotId:'${spot.id}',count:${S.queueMax}})">${S.member ? 'Queue x25 (member)' : 'Queue max'}</a></p>`;
+  }
+  h += '<h2>Your skills</h2><p>' + S.skillList.map(s =>
+    `${s} Lv ${S.skills[s].level}`).join(' · ') + '</p>';
+  return h;
+}
+function itemLine(id, qty, where) {
+  return `<a onclick="showItem('${id}','${where}')">${esc(itemName(id))}${qty>1?' x'+qty:''}</a>`;
+}
+function viewCharacter() {
+  const total = S.skillList.reduce((a,s) => a + S.skills[s].level, 0);
+  let h = `<h2>${esc(S.name)}${S.member ? ' · Member' : ''}${S.isOwner ? ' · Owner' : ''}</h2>
+    <p>Gold: ${S.gold} · Health: ${S.hp}/${S.maxHp} · Total level: ${total}<br>
+    In your hands: ${S.held ? esc(itemName(S.held)) + ' (<a onclick="act(\'/api/unequip\',{slot:\'held\'})">put away</a>)' : 'nothing — click a tool below to hold it'}<br>
+    Wearing: ${S.armor ? esc(itemName(S.armor)) + ' (<a onclick="act(\'/api/unequip\',{slot:\'armor\'})">take off</a>)' : 'no armor'}<br>
+    Mount: ${S.mount ? esc(itemName(S.mount)) : 'on foot'}</p>
+    <p>${S.skillList.map(s => `${s} Lv ${S.skills[s].level}`).join(' · ')}</p>
+    <h2>What you are carrying (${S.bagCount}/${S.bagCap})</h2>
+    <p class="small">Click an item to see it.</p><div class="items">`;
+  const entries = Object.entries(S.inv).sort((a,b) => itemName(a[0]).localeCompare(itemName(b[0])));
+  h += entries.length ? entries.map(([id,q]) => itemLine(id,q,'bag')).join('') : '<span class="small">Bag is empty.</span>';
+  return h + '</div>';
+}
+function viewWorld() {
+  let h = `<h2>World</h2><p>You are in <b>${esc(S.town.name)}</b>. ${esc(S.town.desc)}</p><p>`;
+  h += S.roads.map(r => {
+    const lock = r.membersOnly && !S.member;
+    return `${esc(r.name)}${r.membersOnly?' (members)':''} — ${fmtTime(r.seconds)} ` +
+      (lock ? '<span class="dim">members only</span>' : `<a onclick="act('/api/travel',{to:'${r.to}'})">travel</a>`);
+  }).join('<br>');
+  h += '</p><p class="small">A mount and membership both make travel faster.</p>';
+  return h;
+}
+function viewMarket() {
+  let h = '<h2>Market</h2>';
+  if (S.location !== 'emberfall' && S.location !== 'sanctum') {
+    h += '<p>Old Tam trades in Emberfall. Player listings below work from anywhere.</p>';
+  } else {
+    h += `<p>Old Tam buys at ${S.member ? 'half' : 'a quarter'} value${S.member?' (member rate)':''} and sells at 3x. Click an item to see it.</p>`;
+    const sellable = Object.entries(S.inv).sort((a,b) => itemName(a[0]).localeCompare(itemName(b[0])));
+    h += '<h2>Sell to Old Tam</h2><p>' + (sellable.length ? sellable.map(([id,q]) => {
+      const price = Math.max(1, Math.floor(S.items[id].value * (S.member ? 0.5 : 0.25)));
+      return `${itemLine(id,q,'bag')} — ${price}g each · <a onclick="act('/api/sell',{item:'${id}',qty:1})">sell 1</a> · <a onclick="act('/api/sell',{item:'${id}',qty:${q}})">sell all</a>`;
+    }).join('<br>') : 'Nothing to sell.') + '</p>';
+    const shop = Object.values(S.items).filter(i => i.tool || i.armor || i.mount || i.heal)
+      .sort((a,b) => a.value - b.value);
+    h += '<h2>Buy from Old Tam</h2><p>' + shop.map(i =>
+      `${itemLine(i.id,1,'shop')} — ${i.value*3}g${i.membersOnly?' (members)':''} · <a onclick="act('/api/buy',{item:'${i.id}',qty:1})">buy</a>`
+    ).join('<br>') + '</p>';
+  }
+  h += '<h2>Player listings</h2><p>' + (listings.length ? listings.map(l =>
+    `${l.qty}x ${esc(itemName(l.item))} — ${l.price}g from ${esc(l.seller_name)} · ` +
+    (l.seller_name === S.name
+      ? `<a onclick="act('/api/listings/cancel',{id:${l.id}}).then(()=>go('market'))">cancel</a>`
+      : `<a onclick="act('/api/listings/buy',{id:${l.id}}).then(()=>go('market'))">buy</a>`)
+  ).join('<br>') : 'No listings yet.') + '</p>';
+  h += `<h2>List your own goods</h2>
+    <p class="small">Click an item in your bag to pick it, then set quantity and total price.</p>
+    <div class="items">${Object.entries(S.inv).map(([id,q]) =>
+      `<a class="${listItemPick===id?'sel':''}" onclick="listItemPick='${id}';render()">${esc(itemName(id))} x${q}</a>`).join('')}</div>
+    <p>Qty <input id="listQty" type="number" value="1" style="width:70px">
+       Price (gold) <input id="listPrice" type="number" value="50" style="width:90px">
+       <a onclick="doList()">List it</a></p>`;
+  return h;
+}
+async function doList() {
+  if (!listItemPick) { flash = 'Pick an item first.'; render(); return; }
+  await act('/api/listings', { item: listItemPick, qty: Number($('listQty').value), price: Number($('listPrice').value) });
+  go('market');
+}
+function viewHome() {
+  let h = `<h2>Home storage (${S.bankCount}/${S.bankCap})</h2>
+    <p class="small">Safe storage. Bag ${S.bagCount}/${S.bagCap}. Upgrades add 50 spaces.</p>
+    <p><a onclick="act('/api/upgrade',{kind:'bag'})">Upgrade bag (${500*(S.bagUpgrades+1)}g)</a> ·
+       <a onclick="act('/api/upgrade',{kind:'bank'})">Upgrade storage (${500*(S.bankUpgrades+1)}g)</a></p>
+    <h2>In storage</h2><p>`;
+  const bankEntries = Object.entries(S.bank).sort((a,b) => itemName(a[0]).localeCompare(itemName(b[0])));
+  h += bankEntries.length ? bankEntries.map(([id,q]) =>
+    `${itemLine(id,q,'bank')} · <a onclick="act('/api/bank',{item:'${id}',qty:1,dir:'withdraw'})">take 1</a> · <a onclick="act('/api/bank',{item:'${id}',qty:${q},dir:'withdraw'})">take all</a>`
+  ).join('<br>') : 'Nothing stored.';
+  h += '</p><h2>In your bag</h2><p>';
+  const invEntries = Object.entries(S.inv).sort((a,b) => itemName(a[0]).localeCompare(itemName(b[0])));
+  h += invEntries.length ? invEntries.map(([id,q]) =>
+    `${itemLine(id,q,'bag')} · <a onclick="act('/api/bank',{item:'${id}',qty:1,dir:'deposit'})">store 1</a> · <a onclick="act('/api/bank',{item:'${id}',qty:${q},dir:'deposit'})">store all</a>`
+  ).join('<br>') : 'Bag is empty.';
+  return h + '</p>';
+}
+function viewMembers() {
+  let h = '<h2>Members</h2>';
+  if (S.member) {
+    const days = Math.max(0, Math.ceil((S.membershipUntil - (Date.now()+serverOffset)) / 86400000));
+    h += `<p class="ok"><b>MEMBERSHIP ACTIVE</b> — ${days} day${days===1?'':'s'} left (until ${new Date(S.membershipUntil).toLocaleDateString()}).</p>`;
+  } else {
+    h += '<p><b>MEMBERSHIP NOT ACTIVE</b></p>';
+  }
+  h += `<p>Price: ${esc(S.memberPrice)}. While active: skill timers 25% faster, travel twice as fast,
+    +25% XP, better combat, +200 bag and storage space, queue of 25, Old Tam pays double,
+    death takes half the gold, faster healing, the members-only Alchemy skill, Emberforged tools,
+    and the Ember Sanctum where every skill trains in one place. Plus a welcome package of
+    2,500 gold, 10 Cooked Salmon, 5 Minor Tonics and 10 Herbs.</p>
+    <p>If membership runs out you keep everything you earned — but member items, Alchemy and the
+    Sanctum lock until you renew, and the Sanctum sends you home.</p>`;
+  if (S.donationLink) h += `<p><a href="${esc(S.donationLink)}" target="_blank" rel="noopener">Pay for membership / donate</a> — then the owner turns it on for you.</p>`;
+  else h += '<p class="small">Payment link not set up yet — ask the owner.</p>';
+  return h;
+}
+function viewOwner() {
+  if (!ownerData) return '<h2>Owner</h2><p>Loading...</p>';
+  let h = '<h2>Owner panel</h2><p>Players:</p><p>' + ownerData.players.map(pl =>
+    `${esc(pl.name)} (${esc(pl.email)})${pl.isOwner?' · owner':''} — ${pl.gold}g, in ${esc((S.towns[pl.location]||{}).name || pl.location)}, ` +
+    (pl.member ? `member until ${new Date(pl.membershipUntil).toLocaleDateString()}` : 'not a member') +
+    ` · <a onclick="ownerMember(${pl.id},'on')">${pl.member?'Extend +30 days':'Turn on (+30 days)'}</a>` +
+    (pl.member ? ` · <a onclick="ownerMember(${pl.id},'off')">Turn off</a>` : '')
+  ).join('<br>') + '</p>';
+  h += `<h2>Payment settings</h2>
+    <p>Donation / payment link<br><input id="ownLink" style="width:90%" value="${esc(ownerData.donationLink)}" placeholder="https://ko-fi.com/yourname"></p>
+    <p>Price text<br><input id="ownPrice" value="${esc(ownerData.memberPrice)}"></p>
+    <p><a onclick="ownerSettings()">Save settings</a></p>`;
+  return h;
+}
+async function ownerMember(userId, action) {
+  await act('/api/owner/membership', { userId, action });
+  ownerData = await api('/api/owner/players').catch(() => ownerData);
+  render();
+}
+async function ownerSettings() {
+  await act('/api/owner/settings', { donationLink: $('ownLink').value, memberPrice: $('ownPrice').value });
+  ownerData = await api('/api/owner/players').catch(() => ownerData);
+  render();
+}
+
+// ---------- item popup ----------
+function showItem(id, where) {
+  const i = S.items[id];
+  if (!i) return;
+  const bits = [`Worth ${i.value} gold`];
+  if (i.tool) bits.push(`Held tool for ${i.skill} (one thing in your hands at a time)`);
+  if (i.armor) bits.push(`Armor: blocks ${i.armor} damage`);
+  if (i.mount) bits.push('Mount: travel faster');
+  if (i.heal) bits.push(`Eat to heal ${i.heal} HP`);
+  if (i.membersOnly) bits.push('Members only');
+  let actions = '';
+  if (where === 'bag') {
+    if (i.tool) actions += `<a onclick="closePopup();act('/api/equip',{item:'${id}'})">Hold it</a> · `;
+    if (i.armor) actions += `<a onclick="closePopup();act('/api/equip',{item:'${id}'})">Wear it</a> · `;
+    if (i.mount) actions += `<a onclick="closePopup();act('/api/equip',{item:'${id}'})">Use as mount</a> · `;
+    if (i.heal) actions += `<a onclick="closePopup();act('/api/eat',{item:'${id}'})">Eat</a> · `;
+  }
+  $('popupBox').innerHTML = `<h2>${esc(i.name)}</h2><p>${bits.join('<br>')}</p>
+    <p>${actions}<a onclick="closePopup()">Close</a></p>`;
+  $('popup').style.display = 'flex';
+}
+function closePopup() { $('popup').style.display = 'none'; }
+$('popup').addEventListener('click', (e) => { if (e.target === $('popup')) closePopup(); });
+
+// ---------- chat ----------
+function chatHtml() {
+  return `<div class="chatbox">
+    <div>${['World','Trade','Help'].map(c =>
+      `<a class="${c===chatChannel?'sel':''}" onclick="chatChannel='${c}';chatSince=0;chatMsgs=[];pollChat();render()">${c}</a>`).join(' · ')} chat</div>
+    <div class="chatmsgs" id="chatMsgs">${chatMsgs.map(m => `<div><b>${esc(m.name)}:</b> ${esc(m.text)}</div>`).join('')}</div>
+    <input id="chatInput" style="width:70%" placeholder="Say something..." onkeydown="if(event.key==='Enter')sendChat()">
+    <a onclick="sendChat()">Say</a></div>`;
+}
+async function pollChat() {
+  if (!S) return;
+  try {
+    const d = await api('/api/chat?channel=' + chatChannel + '&since=' + chatSince);
+    if (d.messages.length) {
+      chatMsgs = chatMsgs.concat(d.messages).slice(-100);
+      chatSince = d.messages[d.messages.length-1].id;
+      const box = $('chatMsgs');
+      if (box) { box.innerHTML = chatMsgs.map(m => `<div><b>${esc(m.name)}:</b> ${esc(m.text)}</div>`).join(''); box.scrollTop = box.scrollHeight; }
+    }
+  } catch (e) { /* chat is best-effort */ }
+}
+async function sendChat() {
+  const text = $('chatInput').value.trim();
+  if (!text) return;
+  $('chatInput').value = '';
+  try { await api('/api/chat', { channel: chatChannel, text }); } catch (e) { flash = e.message; render(); }
+  pollChat();
+}
+
+// ---------- render + timers ----------
+function render() {
+  if (!S) { renderAuth(); return; }
+  const views = { now: viewNow, skills: viewSkills, character: viewCharacter, world: viewWorld, market: viewMarket, home: viewHome, members: viewMembers, owner: viewOwner };
+  const chatInputVal = $('chatInput') ? $('chatInput').value : '';
+  $('app').innerHTML = `
+    <div class="topbar"><h1>Emberfall</h1>
+    <div>${esc(S.name)} · ${S.gold} gold · ${S.hp}/${S.maxHp} HP · ${esc(S.town.name)}${S.member ? ' · Member' : ''}</div>
+    ${nav()}</div>
+    ${flash ? '<p class="err">' + esc(flash) + '</p>' : ''}
+    ${(views[view] || viewNow)()}
+    ${chatHtml()}`;
+  if (chatInputVal) $('chatInput').value = chatInputVal;
+  const box = $('chatMsgs'); if (box) box.scrollTop = box.scrollHeight;
+}
+setInterval(() => {
+  document.querySelectorAll('[data-countdown]').forEach(el => {
+    const left = endsIn(Number(el.dataset.countdown));
+    el.textContent = fmtTime(left);
+    if (left <= 0 && S) refresh();
+  });
+}, 500);
+setInterval(() => { if (S) { refresh(); pollChat(); } }, 15000);
+
+refresh().then(pollChat);
+</script>
+</body>
+</html>
